@@ -2,6 +2,12 @@ on:
   release:
     types:
       - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要更新/上传到的 Release tag'
+        required: true
+        type: string
 
 jobs:
   build:
