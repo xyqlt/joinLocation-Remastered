@@ -1,0 +1,20 @@
+format = 4
+id = "github.com/xyqlt/joinLocation-Remastered"
+version = "2.0.0"
+
+[info]
+name = "joinLocation"
+description = "查询ip地址"
+tags = ["platform:levilamina", "type:mod"]
+
+[[variants.""]]
+side = "server"
+platform = "win-x64"
+
+[variants."".deps]
+"github.com/LiteLDev/LeviLamina" = "26.60.*"
+
+[[variants."".assets]]
+type = "zip"
+urls = ["https://{{id}}/releases/download/v{{version}}/joinLocation-Remastered-windows-x64.zip"]
+place = [{ src = "joinLocation/", dest = "mods/joinLocation/" }]

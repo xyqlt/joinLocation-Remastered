@@ -1,253 +1,436 @@
+#include "Config.h"
 #include "Global.h"
-#include "fmt/core.h"
-#include "ll/api/service/Bedrock.h"
-#include "mc/deps/core/mce/UUID.h"
-#include "mc/network/ServerNetworkHandler.h"
-#include "mc/network/packet/ToastRequestPacket.h"
-#include "nlohmann/json_fwd.hpp"
-#include <httplib.h>
-#include <mc/entity/EntityContext.h>
-#include <mc/entity/utilities/ActorEquipment.h>
-#include <mc/entity/utilities/ActorMobilityUtils.h>
-#include <mc/nbt/CompoundTag.h>
-#include <mc/world/SimpleContainer.h>
-#include <mc/world/actor/Actor.h>
-#include <mc/world/actor/SynchedActorData.h>
-#include <mc/world/actor/SynchedActorDataEntityWrapper.h>
-#include <mc/world/actor/components/SynchedActorDataAccess.h>
+
+#include <ll/api/Config.h>
+#include <ll/api/service/Bedrock.h>
+#include <ll/api/thread/ServerThreadExecutor.h>
+#include <mc/network/packet/ToastRequestPacket.h>
 #include <mc/world/actor/player/Player.h>
-#include <mc/world/attribute/Attribute.h>
-#include <mc/world/attribute/AttributeInstance.h>
-#include <mc/world/attribute/SharedAttributes.h>
-#include <mc/world/level/BlockSource.h>
-#include <mc/world/level/Command.h>
-#include <mc/world/level/IConstBlockSource.h>
 #include <mc/world/level/Level.h>
-#include <mc/world/level/biome/Biome.h>
-#include <mc/world/level/material/Material.h>
-#include <mc/world/scores/Objective.h>
-#include <memory>
+
+#include <httplib.h>
 #include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
+namespace {
 
-using namespace std;
-
-void SplitHttpUrl(const std::string& url, string& host, string& path) {
-    std::string_view sv(url);
-
-    size_t protocolPos = sv.find("://");
-    if (protocolPos != std::string_view::npos) {
-        sv = sv.substr(protocolPos + 3);
-    }
-
-    size_t splitPos = sv.find('/');
-    if (splitPos == std::string_view::npos) {
-        path = "/";
-        host = std::string(sv);
-    } else {
-        path = std::string(sv.substr(splitPos));
-        host = std::string(sv.substr(0, splitPos));
-    }
+std::int64_t nowSeconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-bool HttpGet(
-    const std::string&                           url,
-    const httplib::Headers&                      headers,
-    const std::function<void(int, std::string)>& callback,
-    int                                          timeout = -1
-) {
-    string host, path;
-    SplitHttpUrl(url, host, path);
+std::string jsonString(nlohmann::json const& obj, char const* key) {
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_string()) return "";
+    std::string value = it->get<std::string>();
+    if (value == "*") return "";
+    return value;
+}
 
-    auto cli = std::make_unique<httplib::Client>(host.c_str());
-    if (!cli->is_valid()) {
-        return false;
-    }
-    if (timeout > 0) cli->set_connection_timeout(timeout, 0);
+bool jsonCodeOk(nlohmann::json const& obj, char const* expectedString, long long expectedInt) {
+    auto it = obj.find("code");
+    if (it == obj.end()) return false;
+    if (it->is_string()) return it->get<std::string>() == expectedString;
+    if (it->is_number_integer()) return it->get<long long>() == expectedInt;
+    return false;
+}
 
-    std::thread([cli = std::move(cli), headers, callback, path{std::move(path)}]() {
+// 异步 HTTP GET，回调在工作线程中被调用，回调内部需自行投递回服务器线程
+void httpGet(std::string const& url, std::function<void(int, std::string)> callback) {
+    std::thread([url, callback = std::move(callback)]() {
         try {
-            auto response = cli->Get(path.c_str(), headers);
+            auto schemeEnd = url.find("://");
+            std::string scheme = (schemeEnd == std::string::npos) ? "http" : url.substr(0, schemeEnd);
+            size_t hostStart = (schemeEnd == std::string::npos) ? 0 : schemeEnd + 3;
+            auto pathStart = url.find('/', hostStart);
+            std::string host = url.substr(
+                hostStart,
+                pathStart == std::string::npos ? std::string::npos : pathStart - hostStart
+            );
+            std::string path = (pathStart == std::string::npos) ? "/" : url.substr(pathStart);
 
-            if (!response) {
-                // logger.error("Error in HttpGet: " + std::string(response->reason));
-                callback(-1, "");
-            } else {
-                // if (response->status == 200) {
-                //     logger.info("HttpGet: " + std::string(response->reason));
-                // } else {
-                //     logger.error("HttpGet: " + std::string(response->reason));
-                // }
+            httplib::Client cli(scheme + "://" + host);
+            cli.set_connection_timeout(5, 0);
+            cli.set_read_timeout(10, 0);
+            cli.enable_server_certificate_verification(false);
 
-                callback(response->status, response->body);
+            auto res = cli.Get(path);
+            if (!res) {
+                if (callback) callback(-1, "");
+                return;
             }
-        } catch (const std::exception& e) {
-            logger.error("Error in HttpGet: " + std::string(e.what()));
-            callback(-1, "");
+            if (callback) callback(res->status, res->body);
+        } catch (std::exception const& e) {
+            logger().error("HTTP 请求异常: {}", e.what());
+            if (callback) callback(-1, "");
+        } catch (...) {
+            logger().error("HTTP 请求发生未知异常");
+            if (callback) callback(-1, "");
         }
     }).detach();
-
-    return true;
 }
 
-bool HttpGet(const std::string& url, const std::function<void(int, std::string)>& callback, int timeout = -1) {
-    return HttpGet(url, {}, callback, timeout);
+std::string pickCity(std::vector<std::string> const& location) {
+    if (location.size() > 2 && !location[2].empty()) return location[2];
+    if (location.size() > 1 && !location[1].empty()) return location[1];
+    if (!location.empty() && !location[0].empty()) return location[0];
+    return "";
 }
-void safeCallback(
-    const std::function<void(std::vector<std::string>, mce::UUID&)>& callback,
-    const std::vector<std::string>&                                  result,
-    const mce::UUID&                                                 uuidA
-) {
-    static std::mutex           mutex;
-    std::lock_guard<std::mutex> lock(mutex);
 
-    if (callback) {
-        try {
-            mce::UUID uuidCopy = uuidA; // 创建副本
-            callback(result, uuidCopy);
-        } catch (const std::exception& e) {
-            logger.error("Exception in callback: {}", e.what());
-        } catch (...) {
-            logger.error("Unknown exception in callback!");
-        }
-    } else {
-        logger.error("Callback is nullptr! UUID: {}", uuidA.asString());
-        return;
-    }
+} // namespace
+
+void initializeTaskPool() {
+    // LeviLamina 26.x 移除了 TickSyncTaskPool，使用默认的服务器线程执行器。
+    (void)ll::thread::ServerThreadExecutor::getDefault();
 }
+
+void runOnServerThread(std::function<void()> task) {
+    if (!task) return;
+    ll::thread::ServerThreadExecutor::getDefault().execute(std::move(task));
+}
+
 void getLocation(
     std::string                                                           ip,
-    const std::function<void(std::vector<std::string>, mce::UUID& uuid)>& callback,
-    const mce::UUID&                                                      uuidA
+    std::function<void(std::vector<std::string>, mce::UUID& uuid)> const& callback,
+    mce::UUID const&                                                      uuidA
 ) {
-    string url = "https://mesh.if.iqiyi.com/aid/ip/info?version=1.1.1&ip=" + ip;
-    HttpGet(
-        url,
-        [callback, uuidA](int code, std::string body) {
-            std::vector<std::string> result;
-            // logger.warn("callback called");
-            // logger.info("Body:" + body);
-            // logger.info("Status:" + std::to_string(code));
-            if (code == 200) {
-                nlohmann::json dataJson = nlohmann::json::parse(body);
-                if (dataJson["code"].get<std::string>() == "0") {
-                    auto data = dataJson["data"];
-                    logger.info("data:" + data.dump(4));
-                    try {
-                        if (data.contains("countryCN") && data["countryCN"].is_string()) {
-                            logger.info("countryCN:" + data["countryCN"].get<std::string>());
-
-                            result.push_back(
-                                data["countryCN"].get<std::string>() == "*" ? "\0"
-                                                                            : data["countryCN"].get<std::string>() + " "
-                            );
-                        }
-                        if (data.contains("provinceCN") && data["provinceCN"].is_string()) {
-                            logger.info("provinceCN:" + data["provinceCN"].get<std::string>());
-                            result.push_back(
-                                data["provinceCN"].get<std::string>() == "*"
-                                    ? "\0"
-                                    : data["provinceCN"].get<std::string>() + " "
-                            );
-                        }
-                        if (data.contains("cityCN") && data["cityCN"].is_string()) {
-                            logger.info("cityCN:" + data["cityCN"].get<std::string>());
-                            result.push_back(
-                                data["cityCN"].get<std::string>() == "*" ? "\0"
-                                                                         : data["cityCN"].get<std::string>() + " "
-                            );
-                        }
-
-                        if (data.contains("countyCN") && data["countyCN"].is_string()) {
-                            std::string countyCN = data["countyCN"].get<std::string>();
-                            logger.info("countyCN:" + countyCN);
-                            if (countyCN != "*") {
-                                result.push_back(countyCN == "*" ? "\0" : countyCN + " ");
-                            } else {
-                                if (data.contains("townCN") && data["townCN"].is_string()) {
-                                    logger.info("townCN:" + data["townCN"].get<std::string>());
-                                    result.push_back(
-                                        data["townCN"].get<std::string>() == "*"
-                                            ? "\0"
-                                            : data["townCN"].get<std::string>() + " "
-                                    );
-                                } else {
-                                    result.push_back("\0");
-                                }
-                            }
-                        }
-
-                        if (data.contains("ispCN") && data["ispCN"].is_string()) {
-                            logger.info("ispCN:" + data["ispCN"].get<std::string>());
-                            result.push_back(data["ispCN"]);
-                        }
-                        logger.info(
-                            "result:" + result[0] + " " + result[1] + " " + result[2] + " " + result[3] + " "
-                            + result[4]
-                        );
-
-                        safeCallback(callback, result, uuidA);
-                    } catch (const std::exception& e) {
-                        logger.error("Error processing JSON data: " + std::string(e.what()));
-                        safeCallback(callback, {}, uuidA);
-                    }
+    if (ip.empty()) {
+        logger().warn("getLocation: IP 为空，跳过查询");
+        runOnServerThread([callback, uuidA]() {
+            auto uuidCopy = uuidA;
+            if (callback) {
+                try {
+                    callback({}, uuidCopy);
+                } catch (std::exception const& e) {
+                    logger().error("回调异常: {}", e.what());
                 }
-            } else {
-                safeCallback(callback, {}, uuidA);
             }
-        },
-        3000
-    );
+        });
+        return;
+    }
+
+    std::string url = "https://mesh.if.iqiyi.com/aid/ip/info?version=1.1.1&ip=" + urlEncode(ip);
+    httpGet(url, [callback, uuidA](int status, std::string body) {
+        std::vector<std::string> result;
+        try {
+            if (status == 200) {
+                auto dataJson = nlohmann::json::parse(body);
+                if (jsonCodeOk(dataJson, "0", 0) && dataJson.contains("data") && dataJson["data"].is_object()) {
+                    auto const& data  = dataJson["data"];
+                    std::string county = jsonString(data, "countyCN");
+                    std::string town   = jsonString(data, "townCN");
+                    std::string isp    = jsonString(data, "ispCN");
+                    if (county.empty()) county = town;
+                    result = {
+                        jsonString(data, "countryCN"),
+                        jsonString(data, "provinceCN"),
+                        jsonString(data, "cityCN"),
+                        county,
+                        isp,
+                    };
+                }
+            }
+        } catch (std::exception const& e) {
+            logger().error("解析位置数据失败: {}", e.what());
+            result.clear();
+        } catch (...) {
+            result.clear();
+        }
+
+        runOnServerThread([callback, uuidA, result = std::move(result)]() {
+            auto uuidCopy = uuidA;
+            if (!callback) {
+                logger().error("getLocation 回调为空! UUID: {}", uuidCopy.asString());
+                return;
+            }
+            try {
+                callback(result, uuidCopy);
+            } catch (std::exception const& e) {
+                logger().error("位置回调异常: {}", e.what());
+            } catch (...) {
+                logger().error("位置回调发生未知异常");
+            }
+        });
+    });
 }
 
-bool displayNotice(mce::UUID& uuid) {
+void fetchWeather(std::string city, std::function<void(std::vector<std::string>)> const& callback) {
+    auto finishEmpty = [callback]() {
+        runOnServerThread([callback]() {
+            if (callback) {
+                try {
+                    callback({});
+                } catch (...) {
+                }
+            }
+        });
+    };
+
+    if (!config.enableWeatherService || config.QweatherApiKey.empty() || city.empty()) {
+        finishEmpty();
+        return;
+    }
+
+    std::string key      = urlEncode(config.QweatherApiKey);
+    std::string geoUrl   = "https://geoapi.qweather.com/v2/city/lookup?location=" + urlEncode(city) + "&key=" + key + "&number=1";
+
+    httpGet(geoUrl, [key, callback, finishEmpty](int status, std::string body) {
+        try {
+            if (status != 200) {
+                finishEmpty();
+                return;
+            }
+            auto geo = nlohmann::json::parse(body);
+            if (!jsonCodeOk(geo, "200", 200) || !geo.contains("location") || !geo["location"].is_array()
+                || geo["location"].empty() || !geo["location"][0].is_object()) {
+                finishEmpty();
+                return;
+            }
+            std::string locationId = jsonString(geo["location"][0], "id");
+            if (locationId.empty()) {
+                finishEmpty();
+                return;
+            }
+
+            std::string weatherUrl =
+                "https://devapi.qweather.com/v7/weather/now?location=" + urlEncode(locationId) + "&key=" + key;
+
+            httpGet(weatherUrl, [callback](int weatherStatus, std::string weatherBody) {
+                std::vector<std::string> weather;
+                try {
+                    if (weatherStatus == 200) {
+                        auto w = nlohmann::json::parse(weatherBody);
+                        if (jsonCodeOk(w, "200", 200) && w.contains("now") && w["now"].is_object()) {
+                            auto const& now = w["now"];
+                            weather = {
+                                jsonString(now, "text"),
+                                jsonString(now, "temp").empty() ? "" : jsonString(now, "temp") + "°C",
+                                jsonString(now, "windDir"),
+                                jsonString(now, "windScale").empty() ? "" : jsonString(now, "windScale") + "级",
+                            };
+                        }
+                    }
+                } catch (std::exception const& e) {
+                    logger().error("解析天气数据失败: {}", e.what());
+                    weather.clear();
+                } catch (...) {
+                    weather.clear();
+                }
+
+                runOnServerThread([callback, weather = std::move(weather)]() {
+                    if (!callback) return;
+                    try {
+                        callback(weather);
+                    } catch (std::exception const& e) {
+                        logger().error("天气回调异常: {}", e.what());
+                    } catch (...) {
+                        logger().error("天气回调发生未知异常");
+                    }
+                });
+            });
+        } catch (std::exception const& e) {
+            logger().error("解析城市数据失败: {}", e.what());
+            finishEmpty();
+        } catch (...) {
+            finishEmpty();
+        }
+    });
+}
+
+void refreshPlayerInfoWithLocation(
+    mce::UUID const&         uuid,
+    std::vector<std::string> location,
+    std::string const&       ip
+) {
+    auto& playerConfig          = playerConfigOf(uuid);
+    playerConfig.location       = normalizeLocation(std::move(location));
+    playerConfig.ip             = ip;
+    playerConfig.isCached       = true;
+    playerConfig.lastUpdate     = nowSeconds();
+    auto level                  = ll::service::getLevel();
+    if (level) {
+        if (auto* player = level->getPlayer(uuid)) {
+            playerConfig.realName   = player->getRealName();
+            playerConfig.deviceName = getPlayerDeviceName(uuid);
+        }
+    }
+    if (config.enableCache) setPlayerConfig(uuid, playerConfig);
+}
+
+void refreshPlayerInfo(mce::UUID const& uuid, bool feedback) {
     auto level = ll::service::getLevel();
-    if (!level.has_value()) return false;
+    if (!level) return;
+    auto* player = level->getPlayer(uuid);
+    if (!player) return;
+
+    std::string ip   = SplitIpPort(player->getIPAndPort()).first;
+    std::string name = player->getRealName();
+    {
+        auto& pc          = playerConfigOf(uuid);
+        pc.ip             = ip;
+        pc.realName       = name;
+        pc.deviceName     = getPlayerDeviceName(uuid);
+    }
+    if (feedback) player->sendMessage("§e正在查询位置信息，请稍候...");
+
+    getLocation(ip, [uuid, feedback](std::vector<std::string> result, mce::UUID&) {
+        auto level = ll::service::getLevel();
+        if (!level) return;
+        auto* player = level->getPlayer(uuid);
+        if (!player) return;
+        if (result.empty()) {
+            logger().warn("玩家{}的位置信息查询失败", player->getRealName());
+            if (feedback) player->sendMessage("§c位置信息查询失败，请稍后重试");
+            return;
+        }
+
+        auto& pc        = playerConfigOf(uuid);
+        pc.location     = normalizeLocation(std::move(result));
+        pc.ip           = SplitIpPort(player->getIPAndPort()).first;
+        pc.realName     = player->getRealName();
+        pc.deviceName   = getPlayerDeviceName(uuid);
+        pc.isCached     = true;
+        pc.lastUpdate   = nowSeconds();
+        if (config.enableCache) setPlayerConfig(uuid, pc);
+        logger().info("玩家{}位置信息已更新：{}", pc.realName, formatLocation(pc.location));
+
+        auto finish = [uuid, feedback]() {
+            auto level = ll::service::getLevel();
+            if (!level) return;
+            auto* player = level->getPlayer(uuid);
+            if (!player) return;
+            auto* pc = findPlayerConfig(uuid);
+            if (!pc) return;
+            if (feedback) {
+                player->sendMessage("§a信息已刷新：\n" + formatPlayerInfo(uuid, *pc));
+            } else {
+                displayNotice(uuid);
+            }
+        };
+
+        std::string city = pickCity(pc.location);
+        bool weatherEnabled = config.enableWeatherService && !config.QweatherApiKey.empty() && !city.empty();
+        if (weatherEnabled) {
+            fetchWeather(city, [uuid, finish, feedback](std::vector<std::string> weather) {
+                auto level = ll::service::getLevel();
+                if (!level) return;
+                if (!level->getPlayer(uuid)) return;
+                auto& pc = playerConfigOf(uuid);
+                if (!weather.empty()) {
+                    pc.weather = std::move(weather);
+                    if (config.enableCache) setPlayerConfig(uuid, pc);
+                }
+                (void)feedback;
+                finish();
+            });
+        } else {
+            finish();
+        }
+    }, uuid);
+}
+
+bool displayNotice(mce::UUID const& uuid) {
+    auto level = ll::service::getLevel();
+    if (!level) return false;
     auto* player = level->getPlayer(uuid);
     if (!player) return false;
-    if (!Gdata.playerConfigs[uuid].displayOthers) return false;
-    auto& playerConfig     = Gdata.playerConfigs[uuid];
-    auto& playerName       = playerConfig.realName;
-    auto& playerDeviceName = playerConfig.deviceName;
-    auto& playerLocation   = playerConfig.location;
-    level->forEachPlayer([&](Player& player) -> bool {
-        if (!Gdata.playerConfigs[player.getUuid()].disabledNotice) {
-            logger.info("Display notice to {}", player.getRealName());
-            if (config.enabledToast) {
-                ToastRequestPacket pkt = ToastRequestPacket(
-                    fmt::format("§e{}加入了服务器~", playerName),
-                    fmt::format(
-                        "§e欢迎来自 §c{}§b{}§g{}§5{}§7({}) §e的§4{}§e玩家§a {} §e 加入服务器~",
-                        playerLocation[0],
-                        playerLocation[1],
-                        playerLocation[2],
-                        playerLocation[3],
-                        playerLocation[4],
-                        playerDeviceName,
-                        playerName
-                    )
-                );
-                player.sendNetworkPacket(pkt);
-            }
-            if (config.enabledChat) {
-                player.sendMessage(fmt::format(
-                    "§e欢迎来自 §c{}§b{}§g{}§5{}§7({}) §e的§4{}§e玩家§a {} §e 加入服务器~",
-                    playerLocation[0],
-                    playerLocation[1],
-                    playerLocation[2],
-                    playerLocation[3],
-                    playerLocation[4],
-                    playerDeviceName,
-                    playerName
-                ));
-            }
-            return true;
+    auto* playerConfig = findPlayerConfig(uuid);
+    if (!playerConfig || !playerConfig->displayOthers) return false;
+
+    join_location::PlayerConfig pc = *playerConfig;
+    if (pc.realName.empty()) pc.realName = player->getRealName();
+    if (pc.deviceName.empty()) pc.deviceName = getPlayerDeviceName(uuid);
+
+    std::string location = formatLocation(pc.location);
+    std::string weather  = formatWeather(pc.weather);
+    std::string chatMessage = fmt::format(
+        "§e欢迎来自 §b{}§e 的 §4{}§e 玩家 §a{}§e 加入服务器~",
+        location,
+        pc.deviceName,
+        pc.realName
+    );
+    if (!pc.weather.empty()) chatMessage += fmt::format("\n§e当地天气：§f{}", weather);
+    std::string toastTitle = fmt::format("§e{}加入了服务器~", pc.realName);
+
+    level->forEachPlayer([&](Player& receiver) -> bool {
+        auto* receiverConfig = findPlayerConfig(receiver.getUuid());
+        if (receiverConfig && receiverConfig->disabledNotice) return true;
+        if (config.enabledToast) {
+            ToastRequestPacket pkt(toastTitle, chatMessage);
+            receiver.sendNetworkPacket(pkt);
         }
-        return false;
+        if (config.enabledChat) receiver.sendMessage(chatMessage);
+        return true;
     });
     return true;
+}
+
+bool displayNoticeToPlayer(Player& receiver, join_location::PlayerConfig const& targetConfig) {
+    std::string location = formatLocation(targetConfig.location);
+    std::string message  = fmt::format(
+        "§e玩家 §a{}§e 来自 §b{}§e，设备：§f{}",
+        targetConfig.realName.empty() ? "未知" : targetConfig.realName,
+        location,
+        targetConfig.deviceName.empty() ? "未知设备" : targetConfig.deviceName
+    );
+    if (!targetConfig.weather.empty()) {
+        message += fmt::format("\n§e当地天气：§f{}", formatWeather(targetConfig.weather));
+    }
+    if (config.enabledToast) {
+        ToastRequestPacket pkt("§e玩家信息", message);
+        receiver.sendNetworkPacket(pkt);
+    }
+    if (config.enabledChat) receiver.sendMessage(message);
+    return true;
+}
+
+std::string formatLocation(std::vector<std::string> const& location) {
+    std::string out;
+    for (size_t i = 0; i < location.size() && i < 4; ++i) {
+        if (location[i].empty()) continue;
+        if (!out.empty()) out += " ";
+        out += location[i];
+    }
+    if (out.empty()) out = "未知位置";
+    if (location.size() > 4 && !location[4].empty()) {
+        out += " (" + location[4] + ")";
+    }
+    return out;
+}
+
+std::string formatWeather(std::vector<std::string> const& weather) {
+    std::string out;
+    for (auto const& part : weather) {
+        if (part.empty()) continue;
+        if (!out.empty()) out += " ";
+        out += part;
+    }
+    return out.empty() ? "未知" : out;
+}
+
+std::vector<std::string> normalizeLocation(std::vector<std::string> location) {
+    location.resize(5);
+    for (auto& part : location) {
+        if (part == "\\0") part.clear();
+    }
+    return location;
+}
+
+std::string formatPlayerInfo(mce::UUID const& uuid, join_location::PlayerConfig const& playerConfig) {
+    (void)uuid;
+    return fmt::format(
+        "§e玩家：§f{}\n§eIP：§f{}\n§e位置：§f{}\n§e天气：§f{}\n§e设备：§f{}",
+        playerConfig.realName.empty() ? "未知" : playerConfig.realName,
+        playerConfig.ip.empty() ? "未知" : playerConfig.ip,
+        formatLocation(playerConfig.location),
+        formatWeather(playerConfig.weather),
+        playerConfig.deviceName.empty() ? "未知设备" : playerConfig.deviceName
+    );
 }

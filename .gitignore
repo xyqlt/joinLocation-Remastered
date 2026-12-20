@@ -558,3 +558,9 @@ fabric.properties
 /.idea/
 /.vscode/
 /bin/
+
+.tools/
+.tmp/
+.tmp-llrel/
+.tmp-*/
+.tmp-*

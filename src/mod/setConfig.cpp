@@ -1,36 +1,27 @@
+#include "Config.h"
 #include "Entry.h"
 #include "Global.h"
-#include <ll/api/Config.h>
-#include <ll/api/service/Bedrock.h>
-#include <mc/deps/core/mce/UUID.h>
-#include <mc/deps/core/utility/BinaryStream.h>
-#include <mc/network/NetworkConnection.h>
-#include <mc/network/packet/AddActorBasePacket.h>
-#include <mc/network/packet/BossEventPacket.h>
-#include <mc/network/packet/Packet.h>
-#include <mc/network/packet/RemoveActorPacket.h>
-#include <mc/network/packet/TextPacket.h>
-#include <mc/server/LoopbackPacketSender.h>
-#include <mc/world/ActorUniqueID.h>
-#include <mc/world/actor/player/Player.h>
-#include <mc/world/events/BossEventUpdateType.h>
-#include <mc/world/level/Level.h>
 
-void setPlayerConfig(mce::UUID& uuid, join_location::PlayerConfig& playerConfig) {
-    auto oldPlayerConfig = Gdata.playerConfigs[uuid];
-    auto level           = ll::service::getLevel();
-    if (!level.has_value()) return;
-    Gdata.playerConfigs[uuid] = playerConfig;
-    ll::config::saveConfig(Gdata, join_location::Entry::getInstance().getSelf().getConfigDir() / "data.json");
+#include <ll/api/Config.h>
+
+join_location::PlayerConfig* findPlayerConfig(mce::UUID const& uuid) {
+    auto it = Gdata.playerConfigs.find(uuid.asString());
+    if (it == Gdata.playerConfigs.end()) return nullptr;
+    return &it->second;
 }
+
+join_location::PlayerConfig& playerConfigOf(mce::UUID const& uuid) { return Gdata.playerConfigs[uuid.asString()]; }
+
+void setPlayerConfig(mce::UUID const& uuid, join_location::PlayerConfig const& playerConfig) {
+    Gdata.playerConfigs[uuid.asString()] = playerConfig;
+    if (!ll::config::saveConfig(Gdata, join_location::Entry::getInstance().getSelf().getConfigDir() / "data.json")) {
+        logger().warn("保存 data.json 失败");
+    }
+}
+
 void setGlobalConfig(join_location::Config newConfig) {
-    config.version               = newConfig.version;
-    config.enableCache           = newConfig.enableCache;
-    config.enableRegisterCommand = newConfig.enableRegisterCommand;
-    config.enabledChat           = newConfig.enabledChat;
-    config.enabledPAPI           = newConfig.enabledPAPI;
-    config.enabledToast          = newConfig.enabledToast;
-    config.alias                 = newConfig.alias;
-    config.command               = newConfig.command;
-    ll::config::saveConfig(config, join_location::Entry::getInstance().getSelf().getConfigDir() / "config.json");
+    config = std::move(newConfig);
+    if (!ll::config::saveConfig(config, join_location::Entry::getInstance().getSelf().getConfigDir() / "config.json")) {
+        logger().warn("保存 config.json 失败");
+    }
 }
