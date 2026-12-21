@@ -70,6 +70,6 @@ std::string formatPlayerInfo(mce::UUID const& uuid, join_location::PlayerConfig 
 std::vector<std::string> normalizeLocation(std::vector<std::string> location);
 
 // 命令与表单
-void registerCommands();
+bool registerCommands();
 bool sendConfigForm(mce::UUID& uuid);
 bool sendPlayerForm(mce::UUID& uuid);

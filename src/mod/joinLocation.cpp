@@ -61,8 +61,15 @@ void httpGet(std::string const& url, std::function<void(int, std::string)> callb
             cli.set_read_timeout(10, 0);
             cli.enable_server_certificate_verification(false);
 
-            auto res = cli.Get(path);
+            httplib::Result res;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                res = cli.Get(path);
+                bool transient = !res || res->status == 429 || (res->status >= 500 && res->status < 600);
+                if (!transient) break;
+                if (attempt < 2) std::this_thread::sleep_for(std::chrono::milliseconds(400 * (attempt + 1)));
+            }
             if (!res) {
+                logger().warn("HTTP GET 失败: {}", httplib::to_string(res.error()));
                 if (callback) callback(-1, "");
                 return;
             }
@@ -122,19 +129,23 @@ void getLocation(
         try {
             if (status == 200) {
                 auto dataJson = nlohmann::json::parse(body);
-                if (jsonCodeOk(dataJson, "200", 200) && dataJson.contains("data") && dataJson["data"].is_object()) {
-                    auto const& data = dataJson["data"];
-                    if (data.contains("location") && data["location"].is_object()) {
-                        auto const& location = data["location"];
-                        result = {
-                            jsonString(location, "country"),
-                            jsonString(location, "province"),
-                            jsonString(location, "city"),
-                            jsonString(location, "district"),
-                            jsonString(location, "isp"),
-                        };
-                    }
+                bool validResponse = jsonCodeOk(dataJson, "200", 200) && dataJson.contains("data")
+                                  && dataJson["data"].is_object() && dataJson["data"].contains("location")
+                                  && dataJson["data"]["location"].is_object();
+                if (validResponse) {
+                    auto const& location = dataJson["data"]["location"];
+                    result = {
+                        jsonString(location, "country"),
+                        jsonString(location, "province"),
+                        jsonString(location, "city"),
+                        jsonString(location, "district"),
+                        jsonString(location, "isp"),
+                    };
+                } else {
+                    logger().warn("位置查询失败: 接口返回错误或缺少 data.location, 响应: {}", body.substr(0, 200));
                 }
+            } else if (status >= 0) {
+                logger().warn("位置查询失败: 接口返回 HTTP {}, 响应: {}", status, body.substr(0, 200));
             }
         } catch (std::exception const& e) {
             logger().error("解析位置数据失败: {}", e.what());

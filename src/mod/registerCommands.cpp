@@ -10,11 +10,11 @@
 #include <mc/world/actor/player/Player.h>
 #include <mc/world/level/Level.h>
 
-void registerCommands() {
+bool registerCommands() {
     auto commandRegistry = ll::service::getCommandRegistry();
     if (!commandRegistry) {
         logger().error("failed to get command registry");
-        return;
+        return false;
     }
 
     auto& command = ll::command::CommandRegistrar::getInstance(false)
@@ -50,4 +50,5 @@ void registerCommands() {
             sendPlayerForm(uuid);
         }
     );
+    return true;
 }

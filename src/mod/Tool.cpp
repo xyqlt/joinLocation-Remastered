@@ -44,15 +44,40 @@ std::string getPlayerDeviceName(mce::UUID const& uuid) {
 }
 
 std::pair<std::string, std::string> SplitIpPort(std::string const& ipAndPort) {
-    std::string ip, port;
-    size_t      pos = ipAndPort.find(':');
-    if (pos != std::string::npos) {
-        ip   = ipAndPort.substr(0, pos);
-        port = ipAndPort.substr(pos + 1);
-    } else {
-        ip = ipAndPort;
+    if (ipAndPort.empty()) return {};
+
+    // [IPv6]:port
+    if (ipAndPort.front() == '[') {
+        auto end = ipAndPort.find(']');
+        if (end != std::string::npos) {
+            std::string port;
+            if (end + 1 < ipAndPort.size() && ipAndPort[end + 1] == ':') port = ipAndPort.substr(end + 2);
+            return {ipAndPort.substr(1, end - 1), port};
+        }
     }
-    return {ip, port};
+
+    auto first = ipAndPort.find(':');
+    if (first == std::string::npos) return {ipAndPort, ""};
+
+    auto last = ipAndPort.rfind(':');
+    if (first == last) return {ipAndPort.substr(0, first), ipAndPort.substr(first + 1)};
+
+    // 兼容未带方括号的 IPv6:port；getIPAndPort 末尾端口为 1~5 位数字
+    auto        host = ipAndPort.substr(0, last);
+    std::string port = ipAndPort.substr(last + 1);
+    if (!port.empty() && port.size() <= 5 && isIP(host)) {
+        bool numericPort = true;
+        for (unsigned char c : port) {
+            if (c < '0' || c > '9') {
+                numericPort = false;
+                break;
+            }
+        }
+        if (numericPort) return {host, port};
+    }
+
+    // 没有端口的合法 IPv6
+    return {ipAndPort, ""};
 }
 
 bool isIP(std::string const& ip) {

@@ -17,6 +17,20 @@ namespace join_location {
 
 namespace {
 ll::event::ListenerPtr commandRegisterListener;
+bool                   commandsRegistered = false;
+
+void ensureCommandRegisterListener() {
+    if (commandRegisterListener) return;
+    commandRegisterListener =
+        ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerCommandRegisterEvent>(
+            [](ll::event::ServerCommandRegisterEvent&) {
+                commandsRegistered = config.enableRegisterCommand && registerCommands();
+            }
+        );
+    if (!commandRegisterListener) {
+        logger().warn("命令注册事件监听失败");
+    }
+}
 }
 
 Entry& Entry::getInstance() {
@@ -72,6 +86,9 @@ bool Entry::load() {
     getSelf().getLogger().info(
         fmt::format(fmt::fg(fmt::color::pink), "模组JoinLocation重制版已加载！版本：{}", VERSION.to_string())
     );
+    // LeviLamina 26.60 在服务器启动后才启用模组，而命令注册事件在此之前触发。
+    // 因此必须在 load 阶段就监听事件，不能等到 enable 阶段。
+    ensureCommandRegisterListener();
     return true;
 }
 
@@ -79,13 +96,10 @@ bool Entry::enable() {
     getSelf().getLogger().debug("Enabling...");
     initializeTaskPool();
     ListenerCall(true);
-    if (config.enableRegisterCommand && !commandRegisterListener) {
-        commandRegisterListener =
-            ll::event::EventBus::getInstance().emplaceListener<ll::event::ServerCommandRegisterEvent>(
-                [](ll::event::ServerCommandRegisterEvent&) {
-                    if (config.enableRegisterCommand) registerCommands();
-                }
-            );
+    ensureCommandRegisterListener();
+    if (config.enableRegisterCommand && !commandsRegistered) {
+        // 热启用模组时命令注册事件已经结束，直接补注册本次缺失的命令。
+        commandsRegistered = registerCommands();
     }
     return true;
 }
@@ -96,6 +110,7 @@ bool Entry::disable() {
         ll::event::EventBus::getInstance().removeListener(commandRegisterListener);
         commandRegisterListener.reset();
     }
+    commandsRegistered = false;
     ListenerCall(false);
     return true;
 }
