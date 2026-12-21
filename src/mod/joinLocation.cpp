@@ -116,25 +116,24 @@ void getLocation(
         return;
     }
 
-    std::string url = "https://mesh.if.iqiyi.com/aid/ip/info?version=1.1.1&ip=" + urlEncode(ip);
+    std::string url = "https://openapi.dwo.cc/api/ip?ip=" + urlEncode(ip);
     httpGet(url, [callback, uuidA](int status, std::string body) {
         std::vector<std::string> result;
         try {
             if (status == 200) {
                 auto dataJson = nlohmann::json::parse(body);
-                if (jsonCodeOk(dataJson, "0", 0) && dataJson.contains("data") && dataJson["data"].is_object()) {
-                    auto const& data  = dataJson["data"];
-                    std::string county = jsonString(data, "countyCN");
-                    std::string town   = jsonString(data, "townCN");
-                    std::string isp    = jsonString(data, "ispCN");
-                    if (county.empty()) county = town;
-                    result = {
-                        jsonString(data, "countryCN"),
-                        jsonString(data, "provinceCN"),
-                        jsonString(data, "cityCN"),
-                        county,
-                        isp,
-                    };
+                if (jsonCodeOk(dataJson, "200", 200) && dataJson.contains("data") && dataJson["data"].is_object()) {
+                    auto const& data = dataJson["data"];
+                    if (data.contains("location") && data["location"].is_object()) {
+                        auto const& location = data["location"];
+                        result = {
+                            jsonString(location, "country"),
+                            jsonString(location, "province"),
+                            jsonString(location, "city"),
+                            jsonString(location, "district"),
+                            jsonString(location, "isp"),
+                        };
+                    }
                 }
             }
         } catch (std::exception const& e) {

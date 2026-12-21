@@ -6,7 +6,7 @@
 
 ## 功能
 
-- 玩家加入时自动查询 IP 归属地（ip-api / ipinfo / iqiyi 等接口）并缓存到 `data.json`
+- 玩家加入时自动查询 IP 归属地（小渡 API：`https://openapi.dwo.cc/api/ip`）并缓存到 `data.json`
 - 自动解析玩家设备平台并显示中文设备名
 - 可选接入和风天气（QWeather）查询所在地实时天气与天气预报
 - 进服提示：支持聊天栏提示、Toast 提示
